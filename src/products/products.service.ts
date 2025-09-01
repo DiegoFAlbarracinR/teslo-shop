@@ -1,11 +1,12 @@
-import { BadRequestException, Injectable, InternalServerErrorException, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, InternalServerErrorException, Logger, NotFoundException, Delete } from '@nestjs/common';
 import { CreateProductDto } from './dto/create-product.dto';
 import { UpdateProductDto } from './dto/update-product.dto';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
-import { Product } from './entities/product.entity';
+import { DataSource, Repository } from 'typeorm';
 import { PaginationDto } from '../common/dtos/pagination.dto';
 import { validate as isUUID } from 'uuid';
+import { Product, ProductImage } from './entities';
+import { User } from 'src/auth/entities/user.entity';
 
 @Injectable()
 export class ProductsService {
@@ -14,15 +15,22 @@ export class ProductsService {
 
   constructor(
     @InjectRepository(Product)
-    private readonly productRepository: Repository<Product>
+    private readonly productRepository: Repository<Product>,
+    @InjectRepository(ProductImage)
+    private readonly productImageRepository: Repository<ProductImage>,
+    private readonly dataSource: DataSource
   ){}
 
-  async create(createProductDto: CreateProductDto) {
+  async create(createProductDto: CreateProductDto, user: User) {
     try {
-
-      const producto = this.productRepository.create( createProductDto );
+      const {images = [], ...productDetails} = createProductDto;
+      const producto = this.productRepository.create( {
+        ...productDetails,
+        images: images.map( image => this.productImageRepository.create({ url: image }) ),
+        user: user,
+      } );
       await this.productRepository.save( producto );
-      return producto;
+      return {...producto, images};
 
     } catch (error) {
       //Creamos un método para manejo de errores en la BD
@@ -35,9 +43,15 @@ export class ProductsService {
     try {
       const productos = await this.productRepository.find({
         take: limit,
-        skip: offset
+        skip: offset,
+        relations: {
+          images: true
+        }
       });
-      return productos;
+      return productos.map( ({images, ...rest}) => ({
+        ...rest,
+        images: images?.map( img => img.url )
+      }) );
     } catch (error) {
       this.handdleDBExceptions( error );
     }
@@ -48,35 +62,67 @@ export class ProductsService {
     if(isUUID(term)) {
       producto = await this.productRepository.findOneBy({ id: term });
     } else {
-      const queryBuilder = this.productRepository.createQueryBuilder();
+      const queryBuilder = this.productRepository.createQueryBuilder('prod');
       producto = await queryBuilder
       .where('UPPER(title) = :title or slug = :slug', {
         title: term.toUpperCase(),
         slug: term.toLowerCase(),
-      }).getOne();
+      })
+      .leftJoinAndSelect('prod.images','prodImages')
+      .getOne();
     }
     if(!producto) throw new NotFoundException(`Product with id ${term} not found`);
     return producto;
   }
 
-  async update(id: string, updateProductDto: UpdateProductDto) {
+  async findOnePlain( term: string) {
+    const { images = [], ...rest } = await this.findOne( term );
+    return {
+      ...rest,
+      images: images.map( image => image.url ),
+    }
+  }
+
+  async update(id: string, updateProductDto: UpdateProductDto, user: User) {
+
+    const {images, ...toUpdate} = updateProductDto;
     const producto = await this.productRepository.preload({
       id: id,
-      ...UpdateProductDto
+      ...toUpdate,
     });
+
     if(!producto) throw new NotFoundException(`Product not found with id: ${ id }`);
+
+    const queryRunner = this.dataSource.createQueryRunner();
+    await queryRunner.connect();
+    await queryRunner.startTransaction();
+    
     try {
-      await this.productRepository.save( producto );
-      return producto;
+
+      if( images ) {
+        await queryRunner.manager.delete( ProductImage, { product: { id }} )
+        producto.images = images.map( 
+          image => this.productImageRepository.create({ url: image }) 
+        );
+      }
+      producto.user = user;
+      await queryRunner.manager.save( producto );
+      await queryRunner.commitTransaction();
+      await queryRunner.release();
+      return this.findOnePlain( id );
+
     } catch (error) {
+      await queryRunner.rollbackTransaction();
+      await queryRunner.release();
       this.handdleDBExceptions(error);
     }
+
   }
 
   async remove(id: string) {
     const producto = await this.findOne( id );
     try {
-      await this.productRepository.remove(producto);
+      await this.productRepository.remove( producto );
     } catch (error) {
       this.handdleDBExceptions( error );
     }
@@ -87,6 +133,19 @@ export class ProductsService {
     if(error.code === '23505') throw new BadRequestException(error.detail);
     this.logger.error(error);
     throw new InternalServerErrorException ('Unexpected error, check server log');
+  }
+
+  async deleteAllProducts() {
+    const query = this.productRepository.createQueryBuilder('product');
+    try {
+      return await query
+      .delete()
+      .where({})
+      .execute();
+      
+    } catch (error) {
+      this.handdleDBExceptions( error );
+    }
   }
 
 }

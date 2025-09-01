@@ -15,7 +15,10 @@
 5. Levantar la Base de Datos
 ``` docker-compose up -d ```
 
-6. Levantar: ``` yarn start_dev ```
+6. Ejecutar SEEd
+``` docker-compose up -d ```
+
+7. Levantar: ``` http://localhost:3000/api/seed ```
 
 ## License
 
